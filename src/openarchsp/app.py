@@ -64,6 +64,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QStatusBar,
     QProgressBar,
+    QProgressDialog,
     QPushButton,
     QStackedWidget,
     QToolButton,
@@ -84,6 +85,7 @@ from openarchsp.drawing import make_scene, prepare_background, read_dxf
 from openarchsp.project import PathSettings, Project, SweptPathDocument, calculate_path, save_project
 from openarchsp.swept_path import polygons
 from openarchsp import __version__
+from openarchsp import updater
 from openarchsp.standard_profiles import standard_vehicle_geometries
 from openarchsp.vehicles import (
     CUSTOM_RIGID_VEHICLE,
@@ -296,6 +298,32 @@ class _UpdateCheckWorker(QRunnable):
             self.signals.finished.emit(None, "No published release was found yet." if error.code == 404 else str(error))
         except (URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError) as error:
             self.signals.finished.emit(None, str(error))
+
+
+class _DownloadSignals(QObject):
+    progress = Signal(object, object)
+    finished = Signal(object, str)
+
+
+class _UpdateDownloadWorker(QRunnable):
+    def __init__(self, asset, directory: Path):
+        super().__init__()
+        self.asset = asset
+        self.directory = directory
+        self.cancel_requested = False
+        self.signals = _DownloadSignals()
+
+    def run(self):
+        try:
+            path = updater.download_asset(
+                self.asset, self.directory / self.asset.name,
+                progress=self.signals.progress.emit, cancelled=lambda: self.cancel_requested,
+            )
+            self.signals.finished.emit(path, "")
+        except updater.UpdateCancelled:
+            self.signals.finished.emit(None, "")
+        except (URLError, TimeoutError, OSError, ValueError) as error:
+            self.signals.finished.emit(None, str(error) or type(error).__name__)
 
 
 class _LoadSignals(QObject):
@@ -772,6 +800,8 @@ class MainWindow(QMainWindow):
         self.update_pool.setMaxThreadCount(1)
         self._update_check_running = False
         self._update_check_manual = False
+        self._update_download = None
+        self._pending_install = None
         self.vehicle_geometries = self._load_vehicle_geometries()
         self._last_vehicle_geometry_mode: bool | None = None
 
@@ -907,16 +937,90 @@ class MainWindow(QMainWindow):
         url = str(release.get("html_url", ""))
         if not url.startswith("https://github.com/kristiangl/OpenArchSP/releases/"):
             url = "https://github.com/kristiangl/OpenArchSP/releases/latest"
+        asset = updater.select_asset(release)
+        plan = updater.install_plan()
+        can_install = asset is not None and plan.kind != "manual"
         message = QMessageBox(self)
         message.setWindowTitle("OpenArch Swept Paths update available")
         message.setText(f"Version {tag.removeprefix('v')} is available. You are using {__version__}.")
-        message.setInformativeText("Open the release page to download the installer for this computer.")
+        if can_install:
+            message.setInformativeText("Download and install it now? The app restarts once the update is ready.")
+        elif asset is None:
+            message.setInformativeText("This release has no installer for this computer. Open the release page to check.")
+        else:
+            message.setInformativeText(f"{plan.reason} Open the release page to download the installer.")
         message.setDetailedText(str(release.get("body") or "No release notes were provided.")[:5000])
-        open_button = message.addButton("Open release page", QMessageBox.ButtonRole.AcceptRole)
+        install_button = None
+        if can_install:
+            install_button = message.addButton("Download and install", QMessageBox.ButtonRole.AcceptRole)
+        open_button = message.addButton("Open release page", QMessageBox.ButtonRole.ActionRole)
         message.addButton("Later", QMessageBox.ButtonRole.RejectRole)
         message.exec()
-        if message.clickedButton() == open_button:
+        if install_button is not None and message.clickedButton() == install_button:
+            self._download_update(asset, plan, tag)
+        elif message.clickedButton() == open_button:
             QDesktopServices.openUrl(QUrl(url))
+
+    def _download_update(self, asset, plan, tag: str) -> None:
+        if self._update_download is not None:
+            return
+        try:
+            directory = updater.download_directory(plan)
+        except OSError as error:
+            QMessageBox.warning(self, "Update failed", str(error))
+            return
+        progress = QProgressDialog(f"Downloading {asset.name}…", "Cancel", 0, 100, self)
+        progress.setWindowTitle("Downloading update")
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.setValue(0)
+        worker = _UpdateDownloadWorker(asset, directory)
+
+        def report(received, total):
+            if total:
+                progress.setValue(min(100, int(received * 100 / total)))
+            progress.setLabelText(f"Downloading {asset.name}… {received / 1_048_576:.1f} MB")
+
+        def cancel():
+            worker.cancel_requested = True
+            progress.setLabelText("Cancelling…")
+
+        worker.signals.progress.connect(report)
+        worker.signals.finished.connect(lambda path, error: self._update_downloaded(path, error, plan, tag, progress))
+        progress.canceled.connect(cancel)
+        self._update_download = worker
+        self.update_action.setEnabled(False)
+        self.update_pool.start(worker)
+
+    def _update_downloaded(self, path, error: str, plan, tag: str, progress) -> None:
+        self._update_download = None
+        self.update_action.setEnabled(True)
+        progress.close()
+        progress.deleteLater()
+        if error:
+            QMessageBox.warning(self, "Update failed", f"The update could not be downloaded.\n\n{error}")
+            return
+        if path is None:
+            return
+        try:
+            self._pending_install = updater.prepare_install(plan, Path(path))
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "Update failed", f"The update could not be prepared.\n\n{error}")
+            return
+        later = ("Otherwise the new version opens the next time you start the app." if plan.kind == "appimage"
+                 else "Otherwise you can install it later from Help → Check for Updates.")
+        buttons = QMessageBox.StandardButton
+        choice = QMessageBox.question(
+            self, "Update ready",
+            f"Version {tag.removeprefix('v')} is ready. Restart OpenArch Swept Paths now to finish updating?\n\n{later}",
+            buttons.Yes | buttons.No, buttons.Yes,
+        )
+        if choice == buttons.Yes:
+            self.close()
+        else:
+            self._pending_install = None
 
     def _automatic_updates_toggled(self, enabled: bool) -> None:
         QSettings("OpenArch", "OpenArchSweptPaths").setValue("checkForUpdatesAutomatically", enabled)
@@ -3279,6 +3383,12 @@ class MainWindow(QMainWindow):
         if not self._confirm_replace():
             event.ignore()
             return
+        install, self._pending_install = self._pending_install, None
+        if install is not None:
+            try:
+                install()
+            except OSError as error:
+                QMessageBox.critical(self, "Update failed", f"The installer could not be started.\n\n{error}")
         if self._background_tempdir:
             self._background_tempdir.cleanup()
             self._background_tempdir = None
