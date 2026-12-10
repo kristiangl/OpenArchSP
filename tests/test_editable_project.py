@@ -29,7 +29,8 @@ class EditableProjectTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
             prefs = QSettings(str(folder / "settings.ini"), QSettings.Format.IniFormat)
-            with patch("openarchsp.app.QSettings", return_value=prefs):
+            with patch("openarchsp.app.QSettings", return_value=prefs), \
+                 patch.object(QMessageBox, "critical", side_effect=lambda _parent, title, text: self.fail(f"{title}: {text}")):
                 window = MainWindow()
                 self.addCleanup(window.deleteLater)
                 original = folder / "site.dxf"

@@ -42,3 +42,5 @@ Name: "{autodesktop}\OpenArch Swept Paths"; Filename: "{app}\OpenArchSweptPaths.
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional icons:"
 
+[Run]
+Filename: "{app}\OpenArchSweptPaths.exe"; Description: "Launch {#AppName}"; Flags: nowait postinstall
