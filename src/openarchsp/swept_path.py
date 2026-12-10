@@ -16,10 +16,14 @@ Point = tuple[float, float]
 def swept_spans(poses: Iterable[Polygon]) -> Iterable[Polygon]:
     """Bridge adjacent poses of a single convex component, keeping bends local."""
     previous = None
+    bridged = False
     for current in poses:
         if previous is not None:
             yield GeometryCollection([previous, current]).convex_hull
+            bridged = True
         previous = current
+    if previous is not None and not bridged:
+        yield previous
 
 
 def _rectangle(center: Point, heading: float, length: float, width: float) -> Polygon:

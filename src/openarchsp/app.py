@@ -82,7 +82,9 @@ from openarchsp.start_screen import StartScreen
 from openarchsp.analysis import check_envelope_clearance, modelspace_layers
 from openarchsp.history import EditCommand, EditorState, PathState, undoable
 from openarchsp.drawing import make_scene, prepare_background, read_dxf
-from openarchsp.project import PathSettings, Project, SweptPathDocument, calculate_path, save_project
+from openarchsp.project import (
+    PathSettings, Project, SweptPathDocument, calculate_path, save_project, travel_directions
+)
 from openarchsp.swept_path import polygons
 from openarchsp import __version__
 from openarchsp import updater
@@ -1574,13 +1576,13 @@ class MainWindow(QMainWindow):
         self.project_as_action.triggered.connect(lambda: self.save_editable_project(save_as=True))
         file_menu.addSeparator()
 
-        self.export_action = QAction("Export swept paths as DXF…", self)
+        self.export_action = QAction("Export swept paths only (DXF)…", self)
         self.export_action.setIcon(action_icon("export"))
         self.export_action.triggered.connect(self.export_path)
         self.export_action.setEnabled(False)
         file_menu.addAction(self.export_action)
 
-        self.save_copy_action = QAction("Save drawing copy with swept paths as…", self)
+        self.save_copy_action = QAction("Export drawing with swept paths (DXF)…", self)
         self.save_copy_action.setIcon(action_icon("save-copy"))
         self.save_copy_action.triggered.connect(self.save_drawing_copy)
         self.save_copy_action.setEnabled(False)
@@ -1683,8 +1685,11 @@ class MainWindow(QMainWindow):
         toolbar.addAction(delete_waypoints_action)
 
         self.calculate_action.setIconText("Calculate")
-        self.export_action.setIconText("Paths DXF")
-        self.save_copy_action.setIconText("Drawing DXF")
+        self.calculate_action.setToolTip("Recalculate the active path at full detail")
+        self.export_action.setIconText("Export paths")
+        self.export_action.setToolTip("Export the swept paths on their own to a new DXF file")
+        self.save_copy_action.setIconText("Export drawing")
+        self.save_copy_action.setToolTip("Export a DXF copy of the drawing with the swept paths added")
         toolbar.addAction(self.calculate_action)
         toolbar.addSeparator()
         toolbar.addAction(self.export_action)
@@ -3059,16 +3064,12 @@ class MainWindow(QMainWindow):
         direction_layers = {False: f"{prefix}_DIRECTION_FORWARD", True: f"{prefix}_DIRECTION_REVERSE"}
         ensure_layer(direction_layers[False], 4)
         ensure_layer(direction_layers[True], 30)
-        for segment_index, (start, end) in enumerate(zip(path_document.points, path_document.points[1:])):
+        gears = travel_directions(path_document)
+        for gear_reverse, start, end in zip(gears, path_document.points, path_document.points[1:]):
             dx, dy = end[0] - start[0], end[1] - start[1]
             length = math.hypot(dx, dy)
             if length <= 1e-9:
                 continue
-            gear_reverse = (
-                path_document.reverse_segments[segment_index]
-                if segment_index < len(path_document.reverse_segments)
-                else bool(path_document.settings and path_document.settings.reverse)
-            )
             ux, uy = dx / length, dy / length
             nx, ny = -uy, ux
             size = min(length * 0.16, max(0.6 * scale, length * 0.04))
@@ -3076,11 +3077,11 @@ class MainWindow(QMainWindow):
             tip = (midpoint[0] + ux * size, midpoint[1] + uy * size)
             back = (midpoint[0] - ux * size * 0.6, midpoint[1] - uy * size * 0.6)
             modelspace.add_solid(
-                (tip[0] * scale, tip[1] * scale),
-                ((back[0] + nx * size * 0.55) * scale,
-                 (back[1] + ny * size * 0.55) * scale),
-                ((back[0] - nx * size * 0.55) * scale,
-                 (back[1] - ny * size * 0.55) * scale),
+                [
+                    tip,
+                    (back[0] + nx * size * 0.55, back[1] + ny * size * 0.55),
+                    (back[0] - nx * size * 0.55, back[1] - ny * size * 0.55),
+                ],
                 dxfattribs={"layer": direction_layers[gear_reverse]},
             )
 
@@ -3305,7 +3306,7 @@ class MainWindow(QMainWindow):
         )
         target, _ = QFileDialog.getSaveFileName(
             self,
-            "Save drawing copy with swept paths",
+            "Export drawing with swept paths",
             default_name,
             "DXF drawings (*.dxf)",
         )

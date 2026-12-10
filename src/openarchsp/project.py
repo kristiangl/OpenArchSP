@@ -76,12 +76,20 @@ class Project:
     clearance_layers: list[str] = field(default_factory=list)
 
 
+def travel_directions(path: SweptPathDocument) -> list[bool]:
+    """One gear per route leg, filling missing legs with the path's default gear."""
+    legs = max(0, len(path.points) - 1)
+    default = bool(path.settings and path.settings.reverse)
+    directions = [bool(value) for value in path.reverse_segments[:legs]]
+    return directions + [default] * (legs - len(directions))
+
+
 def save_project(target: Path, background: Path, project: Project) -> None:
     paths = []
     for path in project.paths:
         paths.append(dict(id=path.id, name=path.name, vehicle_id=path.vehicle_id,
                           color=path.color, points=path.points,
-                          reverse_segments=path.reverse_segments, stations=path.vehicle_stations,
+                          reverse_segments=travel_directions(path), stations=path.vehicle_stations,
                           settings=asdict(path.settings), clearance_summary=path.clearance_summary))
     used = {path.vehicle_id for path in project.paths}
     manifest = dict(version=1, paths=paths, active_id=project.active_id, units=project.units,
